@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"os"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
@@ -97,6 +99,8 @@ type call struct {
 	live                    *Live
 	cancel                  context.CancelFunc
 	player                  *Player
+	greeted                 bool   // 已经播了录好的开场白
+	early                   []byte // 接通前用户说的话
 	opened, dropping        bool
 	lastSound, lastActivity time.Time
 	lastDropped, dropUntil  time.Time
@@ -192,8 +196,10 @@ func (b *Bridge) begin(cfg *Config, mode Mode, hush bool) {
 	b.c = c
 	c.player = &Player{send: b.dev.Play, lead: 500 * time.Millisecond, prebuffer: 700 * time.Millisecond,
 		after: func(d time.Duration, f func()) *time.Timer { return b.after(c, d, f) }}
-	go b.dev.Chime()
 	logf("📞 正在接通 GPT-Live %s…", mode.Name)
+	if !b.greet(c, hush) {
+		go b.dev.Chime()
+	}
 	prompt := readText(mode.PromptFile)
 	if mode.Memory && prompt != "" {
 		progress := b.memory.Read(cfg.MemoryFile)
@@ -201,6 +207,10 @@ func (b *Bridge) begin(cfg *Config, mode Mode, hush bool) {
 			progress = "还没有，这是第一节课。从求助保命句开始。"
 		}
 		prompt += "\n\n【学习进度】\n" + progress
+	}
+	if prompt != "" { // 不说清楚，它会按别的时区回答“今天几号”
+		now := time.Now().In(zone)
+		prompt += now.Format("\n\n现在是北京时间 2006 年 1 月 2 日 15:04，星期") + string([]rune("日一二三四五六")[now.Weekday()]) + "。"
 	}
 	go func() {
 		// 两件事同时做，缩短等待
@@ -213,7 +223,7 @@ func (b *Bridge) begin(cfg *Config, mode Mode, hush bool) {
 		var live *Live
 		err := errors.New("提示词文件是空的：" + mode.PromptFile)
 		if prompt != "" {
-			live, err = dialLive(ctx, cfg, mode, prompt)
+			live, err = dialLive(ctx, cfg, c.mode, prompt)
 		}
 		if live != nil {
 			b.post(func() { b.started(c, live) })
@@ -227,6 +237,31 @@ func (b *Bridge) begin(cfg *Config, mode Mode, hush bool) {
 		}
 		b.post(func() { b.ready(c, err) })
 	}()
+}
+
+// greet 立刻播放录好的开场白并开始收音，用户不用等接通。没有录音或小爱也被唤醒时返回 false
+func (b *Bridge) greet(c *call, hush bool) bool {
+	if hush || c.mode.Memory {
+		return false
+	}
+	pcm, err := os.ReadFile(filepath.Join(b.dir, "greeting.pcm"))
+	if err != nil || len(pcm) < bytesPerMs*300 || len(pcm)%2 != 0 || !b.open(c) {
+		return false
+	}
+	c.greeted = true
+	c.mode.Greeting = "你刚才已经用语音对用户说了“来啦，想聊什么呀？”，用户听到了。不要再打招呼，保持安静，等用户说话。"
+	c.player.Push(pcm)
+	c.lastSound = time.Now().Add(c.player.Remaining())
+	return true
+}
+
+func (b *Bridge) open(c *call) bool {
+	if err := b.dev.Open(func(pcm []byte) { b.post(func() { b.onMic(c, pcm) }) }); err != nil {
+		logf("❌ 打不开麦克风或喇叭：%v", err)
+		return false
+	}
+	c.opened = true
+	return true
 }
 
 func (b *Bridge) started(c *call, live *Live) {
@@ -252,13 +287,15 @@ func (b *Bridge) ready(c *call, err error) {
 	if b.st != starting {
 		return
 	}
-	if err := b.dev.Open(func(pcm []byte) { b.post(func() { b.onMic(c, pcm) }) }); err != nil {
-		logf("❌ 打不开麦克风或喇叭：%v", err)
+	if !c.opened && !b.open(c) {
 		b.end("接通失败")
 		return
 	}
-	c.opened = true
 	b.st = active
+	if len(c.early) > 0 {
+		c.live.SendAudio(c.early)
+		c.early = nil
+	}
 	logf("🟢 已接通")
 	c.lastActivity = time.Now()
 	c.timers = append(c.timers, b.after(c, c.mode.Max, func() { b.end("达到单次时长上限") }))
@@ -295,7 +332,15 @@ func (b *Bridge) checkIdle(c *call) {
 func (c *call) speaking() bool { return time.Now().Before(c.lastSound.Add(tail)) }
 
 func (b *Bridge) onMic(c *call, pcm []byte) {
-	if b.c != c || b.st != active {
+	if b.c != c {
+		return
+	}
+	if b.st == starting && !c.speaking() {
+		// GPT-Live 允许一次补发 5 秒以内
+		c.early = append(c.early, pcm...)
+		c.early = c.early[max(0, len(c.early)-4000*bytesPerMs):]
+	}
+	if b.st != active {
 		return
 	}
 	// 送等长的静音而不是不送：GPT-Live 需要连续的音频流来计时

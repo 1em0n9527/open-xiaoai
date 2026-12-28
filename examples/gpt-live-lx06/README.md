@@ -74,6 +74,15 @@ sh speaker/build.sh "$(pwd -W)/out"   # 生成 out/xiaomei.img
 
 把 `.env.example` 复制成 `.env`，填令牌和 `LIVE_URL`。走中转站的好处是可以给令牌设额度上限；中转站要支持 `/v1/live/sessions`。
 
+再录一句开场白，喊“小美”时会立刻播放，不用等接通。它会打一通几秒的收费电话；换了 `VOICE` 要重新录：
+
+```shell
+npm install
+node src/greeting.js out/greeting.pcm
+```
+
+不录也能用，只是喊醒后先响提示音，再等几秒才开口。
+
 ### 6. 装进音箱
 
 `/data` 只有约 13 MB，先把小米日志压到 512 KB（`init.sh` 每次开机都会这么做），再传文件：
@@ -81,7 +90,7 @@ sh speaker/build.sh "$(pwd -W)/out"   # 生成 out/xiaomei.img
 ```shell
 S="sh install/ssh.sh"
 $S 'mkdir -p /data/open-xiaoai/logs /data/open-xiaoai/memory; df -k /data'
-for f in kws.img xiaomei.img; do $S "cat > /data/open-xiaoai/$f" < out/$f; done
+for f in kws.img xiaomei.img greeting.pcm; do $S "cat > /data/open-xiaoai/$f" < out/$f; done
 for f in start-kws.sh netwatch.sh; do $S "cat > /data/open-xiaoai/$f; chmod 755 /data/open-xiaoai/$f" < install/$f; done
 $S 'cat > /data/open-xiaoai/keywords.txt' < install/keywords.txt
 for f in prompt.txt prompt-english.txt; do $S "cat > /data/open-xiaoai/$f" < $f; done
@@ -95,7 +104,7 @@ $S 'cat > /data/init.sh; chmod 755 /data/init.sh; sync; reboot' < install/init.s
 
 | 想做什么 | 怎么做 |
 |---|---|
-| 聊天 | “小美”，听到提示音后等她开口；或“小爱同学，打开聊天” |
+| 聊天 | “小美”，她马上应声，说完就可以讲；或“小爱同学，打开聊天” |
 | 英语课 | “英语老师”，或“小爱同学，学英语” |
 | 打断 | 再喊“小美” |
 | 结束 | 单独说“再见”或“拜拜”，或 30 秒不说话 |
@@ -114,7 +123,9 @@ $S 'cat > /data/init.sh; chmod 755 /data/init.sh; sync; reboot' < install/init.s
 
 **声音一个字一个字地卡。** GPT-Live 的声音偶尔会停 0.6 秒才到。开播前先攒 0.7 秒，说话停顿时再把用掉的缓冲补回来。
 
-**喊了没反应。** 其实听到了，只是接通要几秒且没有声音。现在听到就先响一声；直接喊“小美”时也不再等小爱的服务重启。
+**喊了没反应。** 其实听到了，只是接通要几秒且没有声音。现在喊“小美”会立刻播放录好的开场白，同时在后台接通；接通前说的话先存着（最多 4 秒），接通后补发。英语课和从小爱进入的聊天仍要等接通，会先响提示音。
+
+**接通比电脑慢 2 秒。** 不是处理器慢，也不是网络慢：音箱内存小，程序闲置时代码会被系统清掉，接通时再一点点从压缩镜像读回来，光加密握手就从 0.05 秒变成 1.2 秒。做法：用 `mlock2` 把用过的代码锁在内存里（约 3 MB），开机后先热身一次，并记住服务器地址和加密会话。接通从约 2.9 秒降到约 1.1 秒（6 次在 0.7～1.8 秒），和电脑一样，剩下的是中转站和 GPT-Live 准备会话的时间。想自己量，在音箱上运行 `/tmp/xmm/xiaomei /data/open-xiaoai check`，不出声，会产生几秒费用。
 
 **HTTPS 全部失败。** 音箱开机时钟停在过去，证书校验不过，`init.sh` 先校时。
 

@@ -28,6 +28,23 @@ const maxMessage = 4 << 20
 // 记住上次的加密会话，再次接通时少一次往返
 var sessions = tls.NewLRUClientSessionCache(4)
 
+// 记住上次连上的地址，接通时不用等域名查询（音箱上要 0.1～0.5 秒）。连错机器也过不了证书校验
+var known sync.Map
+
+func dialTCP(ctx context.Context, addr string) (net.Conn, error) {
+	if ip, ok := known.Load(addr); ok {
+		if c, err := (&net.Dialer{Timeout: 1500 * time.Millisecond}).DialContext(ctx, "tcp", ip.(string)); err == nil {
+			return c, nil
+		}
+		known.Delete(addr)
+	}
+	c, err := (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+	if err == nil {
+		known.Store(addr, c.RemoteAddr().String())
+	}
+	return c, err
+}
+
 // dial 连接服务器，wss/https 会校验证书
 func dial(ctx context.Context, u *url.URL) (net.Conn, error) {
 	secure := u.Scheme == "wss" || u.Scheme == "https"
@@ -40,9 +57,19 @@ func dial(ctx context.Context, u *url.URL) (net.Conn, error) {
 	}
 	addr := net.JoinHostPort(u.Hostname(), port)
 	if !secure {
-		return (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+		return dialTCP(ctx, addr)
 	}
-	return (&tls.Dialer{Config: &tls.Config{MinVersion: tls.VersionTLS12, ClientSessionCache: sessions}}).DialContext(ctx, "tcp", addr)
+	raw, err := dialTCP(ctx, addr)
+	if err != nil {
+		return nil, err
+	}
+	c := tls.Client(raw, &tls.Config{ServerName: u.Hostname(), MinVersion: tls.VersionTLS12, ClientSessionCache: sessions})
+	if err := c.HandshakeContext(ctx); err != nil {
+		raw.Close()
+		known.Delete(addr)
+		return nil, err
+	}
+	return c, nil
 }
 
 // request 发一个请求，读回状态码和头。body 从返回的 Reader 继续读

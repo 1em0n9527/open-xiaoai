@@ -16,6 +16,7 @@ load() {
   MALLOC_ARENA_MAX=1 MALLOC_MMAP_THRESHOLD_=65536 MALLOC_TRIM_THRESHOLD_=65536 \
     sh -c "echo 1000 > /proc/self/oom_score_adj; exec nice -n 10 $X/kws --model-type=zipformer2 --tokens=$X/tokens.txt --encoder=$X/encoder.onnx --decoder=$X/decoder.onnx --joiner=$X/joiner.onnx --keywords-file=$D/keywords.txt --provider=cpu --num-threads=1 --chunk-size=1024 noop" </dev/null &
   P=$!
+  T=$(date +%s)
   i=0
   while [ $i -lt 40 ] && kill -0 $P 2>/dev/null && [ "$(started)" = "$n" ]; do sleep 1; i=$((i + 1)); done
   sleep 2
@@ -33,6 +34,8 @@ while [ $tries -lt 5 ]; do
   logger -t kws "listener started, pid $P, try $tries"
   wait $P
   logger -t kws "listener ended with code $?"
+  # Retry soon after a one-off kill, but do not keep interrupting Xiaoai
+  [ $(($(date +%s) - T)) -gt 3600 ] && tries=0
   tries=$((tries + 1))
-  sleep 300
+  if [ $tries = 1 ]; then sleep 20; else sleep 300; fi
 done

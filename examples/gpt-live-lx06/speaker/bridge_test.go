@@ -198,7 +198,7 @@ func TestCall(t *testing.T) {
 	r.wait(active)
 	s := r.events[0]["session"].(map[string]any)
 	if r.conns != 1 || r.auth != "Bearer test-key" || s["model"] != "gpt-live-1.2" ||
-		s["instructions"] != readText("../prompt.txt") || s["speech_eagerness"] != "medium" || r.find("session.start", "web_search") != 1 {
+		!strings.HasPrefix(s["instructions"].(string), readText("../prompt.txt")+"\n\n现在是北京时间 20") || s["speech_eagerness"] != "medium" || r.find("session.start", "web_search") != 1 {
 		t.Fatal("会话参数不对", r.conns, s)
 	}
 	voice := tone(60)
@@ -223,6 +223,32 @@ func TestCall(t *testing.T) {
 	r.connect() // 能再次接通
 	if r.dev.get(&r.dev.hush) != 1 || r.dev.get(&r.dev.chimes) != 2 {
 		t.Fatal("直接喊小美不用等小爱安静，且每次都要有提示音")
+	}
+}
+
+func TestRecordedGreeting(t *testing.T) {
+	r := newRig(t, "", "stall")
+	hello := tone(800)
+	os.WriteFile(filepath.Join(r.dir, "greeting.pcm"), hello, 0o644)
+	r.kws("小美")
+	until(t, "没接通就先播开场白", func() bool { return r.dev.n() == len(hello) })
+	r.dev.mic(tone(60)) // 开场白还在响，不能收
+	time.Sleep(1400 * time.Millisecond)
+	r.dev.mic(tone(60))
+	r.dev.mic(tone(60))
+	if r.st() != starting || r.dev.get(&r.dev.chimes) != 0 {
+		t.Fatal("应还在接通，且不用再叮咚")
+	}
+	r.push(obj{"type": "session.started"})
+	r.wait(active)
+	until(t, "补发接通前说的话", func() bool { return r.heard() == 1 })
+	if !bytes.Equal(r.audio[0], append(tone(60), tone(60)...)) || r.find("session.start", "不要再打招呼") != 1 || r.dev.get(&r.dev.opens) != 1 {
+		t.Fatal("补发的声音或开场设置不对")
+	}
+	r.b.post(func() { r.b.end("结束") })
+	r.wait(idle)
+	if r.dev.get(&r.dev.closes) != 1 {
+		t.Fatal("没关声卡")
 	}
 }
 

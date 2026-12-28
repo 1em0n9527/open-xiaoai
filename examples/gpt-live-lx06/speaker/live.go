@@ -40,10 +40,12 @@ type Live struct {
 func dialLive(ctx context.Context, c *Config, m Mode, instructions string) (*Live, error) {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
+	began := time.Now()
 	ws, err := dialWS(ctx, c.URL, c.Key)
 	if err != nil {
 		return nil, err
 	}
+	opened := time.Since(began)
 	// 等待期间被取消或超时就断开，读取会立刻返回
 	unhook := context.AfterFunc(ctx, func() { ws.Close() })
 	backend := obj{"model": c.Backend}
@@ -73,6 +75,7 @@ func dialLive(ctx context.Context, c *Config, m Mode, instructions string) (*Liv
 			}
 			l := &Live{ws: ws, out: make(chan []byte, 200), quit: make(chan struct{})}
 			go l.writer()
+			logf("⏱️ 连上 %d ms，会话就绪 %d ms", opened.Milliseconds(), time.Since(began).Milliseconds())
 			return l, nil
 		}
 	}

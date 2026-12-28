@@ -139,10 +139,31 @@ func main() {
 		logger.path = os.Args[2]
 	}
 	b := newBridge(os.Args[1], &Speaker{})
+	if logger.path == "check" {
+		logger.path = ""
+		if cfg := b.config(); cfg != nil {
+			warm(cfg)
+			check(cfg)
+		}
+		return
+	}
+	lockCode()
 	if cfg := b.config(); cfg != nil {
 		logf("🔊 已启动，喊“%s”聊天，喊“%s”上英语课", strings.Join(cfg.Chat.Wake, "”“"), strings.Join(cfg.English.Wake, "”“"))
 	}
-	go x509.SystemCertPool() // 提前读好证书，免得第一次接通时慢
+	go func() {
+		x509.SystemCertPool()
+		for { // 服务器的加密会话会过期，隔几小时重新热身
+			wait := 4 * time.Hour
+			if cfg := b.config(); cfg != nil {
+				if err := warm(cfg); err != nil {
+					wait = time.Minute
+				}
+			}
+			freeMemory()
+			time.Sleep(wait)
+		}
+	}()
 	go follow("/tmp/open-xiaoai/kws.log", 50*time.Millisecond, func(s string) {
 		if w := parseKeyword(s); w != "" {
 			b.post(func() { b.Keyword(w) })
