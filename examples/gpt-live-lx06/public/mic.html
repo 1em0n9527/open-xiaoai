@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>GPT-Live 麦克风测试</title>
+<style>
+  body { font: 16px/1.6 system-ui, sans-serif; max-width: 34rem; margin: 4rem auto; padding: 0 1rem; color-scheme: light dark; }
+  button { font: inherit; padding: .5rem 1.2rem; margin-right: .5rem; }
+</style>
+<h1>GPT-Live 麦克风测试</h1>
+<p>对话文字和费用显示在运行程序的终端里。接通后按通话时长计费，长时间没人说话会自动断开。</p>
+<button id="start">开始聊天</button><button id="english">上英语课</button><button id="interrupt" disabled>打断</button><button id="stop" disabled>结束</button>
+<p id="status" role="status">未连接</p>
+<script type="module">
+const $ = (id) => document.getElementById(id);
+const RATE = 16000;
+let ctx, ws, stream, playAt = 0, sources = new Set();
+
+const worklet = `registerProcessor('cap', class extends AudioWorkletProcessor {
+  constructor() { super(); this.buf = new Int16Array(960); this.n = 0; }
+  process([input]) {
+    for (const v of input[0] ?? []) {
+      this.buf[this.n++] = Math.max(-1, Math.min(1, v)) * 32767;
+      if (this.n === this.buf.length) { this.port.postMessage(this.buf.slice()); this.n = 0; }
+    }
+    return true;
+  }
+})`;
+
+function status(text) { $('status').textContent = text; }
+function flush() { for (const s of sources) s.stop(); sources.clear(); playAt = 0; }
+function cleanup(text) {
+  flush();
+  stream?.getTracks().forEach((t) => t.stop());
+  ctx?.close(); ws?.close();
+  ctx = ws = stream = null;
+  $('start').disabled = $('english').disabled = false; $('stop').disabled = $('interrupt').disabled = true;
+  if (text) status(text);
+}
+function play(data) {
+  const pcm = new Int16Array(data);
+  const buf = ctx.createBuffer(1, pcm.length, RATE);
+  const ch = buf.getChannelData(0);
+  for (let i = 0; i < pcm.length; i++) ch[i] = pcm[i] / 32768;
+  const s = ctx.createBufferSource();
+  s.buffer = buf; s.connect(ctx.destination);
+  playAt = Math.max(playAt, ctx.currentTime + 0.05);
+  s.start(playAt); playAt += buf.duration;
+  sources.add(s); s.onended = () => sources.delete(s);
+}
+
+async function start(command) {
+  $('start').disabled = $('english').disabled = true; status('正在请求麦克风…');
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+    ctx = new AudioContext({ sampleRate: RATE });
+    await ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([worklet], { type: 'text/javascript' })));
+    const cap = new AudioWorkletNode(ctx, 'cap', { numberOfOutputs: 0, channelCount: 1, channelCountMode: 'explicit' });
+    ctx.createMediaStreamSource(stream).connect(cap);
+    const socket = ws = new WebSocket(`ws://${location.host}`);
+    socket.binaryType = 'arraybuffer';
+    cap.port.onmessage = ({ data }) => { if (socket.readyState === 1) socket.send(data.buffer); };
+    socket.onopen = () => { status('正在接通…'); $('stop').disabled = $('interrupt').disabled = false; socket.send(command); };
+    socket.onclose = () => { if (ws === socket) cleanup('连接已断开'); };
+    socket.onmessage = ({ data }) => {
+      if (ws !== socket) return;
+      if (typeof data !== 'string') return play(data);
+      const m = JSON.parse(data);
+      if (m.type === 'flush') flush();
+      else if (m.type === 'notice') cleanup(m.text);
+      else if (m.type === 'state') m.text === 'open' ? status('已接通，请说话') : cleanup('已结束');
+    };
+  } catch (e) { cleanup(`无法开始：${e.message}`); }
+}
+$('start').onclick = () => start('start');
+$('english').onclick = () => start('start:english');
+$('stop').onclick = () => ws?.send('stop');
+$('interrupt').onclick = () => ws?.send('interrupt');
+</script>
+</html>

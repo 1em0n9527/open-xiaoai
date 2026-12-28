@@ -1,0 +1,13 @@
+{
+  "name": "xiaoai-gpt-live",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=20.12" },
+  "scripts": {
+    "start": "node src/index.js speaker",
+    "mic": "node src/index.js mic",
+    "test": "node --test"
+  },
+  "dependencies": { "ws": "^8.18.0" }
+}

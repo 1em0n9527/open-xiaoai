@@ -1,6 +1,9 @@
 > [!NOTE]
 > **维护状态：活跃更新中。** 本项目最初 Fork 自 [idootop/open-xiaoai](https://github.com/idootop/open-xiaoai)（原项目已归档），现已从小爱音箱改造项目演进为一套**开源、本地优先的家庭 AI 智能管家系统**。每天在真实家庭中运行：客厅的小爱音箱、书房的蓝牙音箱、两路海康摄像头、客厅 TCL 电视、16 台跨品牌家电与手机 QQ 均接入同一套家庭大脑（内置轻量语音网关 + Hermes Agent + Home Assistant）。
 
+> [!TIP]
+> 本 fork 增加了 **[小美：LX06 直连 GPT-Live，不需要电脑](examples/gpt-live-lx06/README.md)**，128 MB 内存的小爱音箱 Pro 也能用。其余内容来自上游。
+
 # Open-XiaoAI · 小七 — 开源家庭 AI 智能管家
 
 **开源、本地优先的家庭 AI 智能管家：任意带麦克风的音箱就能接入，统一接管跨品牌家电、安卓电视与摄像头，能记住习惯、用说话学规矩，在家主动开口、出门 QQ 随时联系。**
