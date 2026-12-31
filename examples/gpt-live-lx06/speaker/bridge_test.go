@@ -207,10 +207,11 @@ func TestCall(t *testing.T) {
 	if !bytes.Equal(r.audio[0], voice) {
 		t.Fatal("麦克风声音被改动")
 	}
+	before := r.dev.n()
 	answer := tone(300)
 	r.speak(answer)
-	until(t, "播放", func() bool { return r.dev.n() == len(answer) })
-	if !bytes.Equal(r.dev.played, answer) {
+	until(t, "播放", func() bool { return r.dev.n() == before+len(answer) })
+	if !bytes.Equal(r.dev.played[before:], answer) {
 		t.Fatal("播放的声音被改动")
 	}
 	r.hear("再")
@@ -221,8 +222,33 @@ func TestCall(t *testing.T) {
 	}
 	until(t, "断开", func() bool { r.mu.Lock(); defer r.mu.Unlock(); return r.gone })
 	r.connect() // 能再次接通
-	if r.dev.get(&r.dev.hush) != 1 || r.dev.get(&r.dev.chimes) != 2 {
+	if r.dev.get(&r.dev.hush) != 1 || r.dev.get(&r.dev.chimes) != 1 || !bytes.HasSuffix(r.dev.played, chime()) {
 		t.Fatal("直接喊小美不用等小爱安静，且每次都要有提示音")
+	}
+}
+
+func TestListenAtChime(t *testing.T) {
+	r := newRig(t, "", "stall")
+	r.kws("小美")
+	until(t, "没接通就叮咚", func() bool { return r.dev.n() == len(chime()) })
+	r.dev.mic(tone(60)) // 叮咚还在响，不能收
+	time.Sleep(600 * time.Millisecond)
+	r.dev.mic(tone(120))
+	if r.st() != starting || r.dev.get(&r.dev.opens) != 1 {
+		t.Fatal("应还在接通，且已经开麦")
+	}
+	r.kws("小美") // 等不及又喊一次，不能影响这通电话，接通后要回应
+	r.push(obj{"type": "session.started"})
+	r.wait(active)
+	until(t, "补发接通前说的话", func() bool { return r.heard() == 1 })
+	if !bytes.Equal(r.audio[0], tone(120)) || r.find("session.start", "不要打招呼") != 1 || r.dev.get(&r.dev.opens) != 1 {
+		t.Fatal("补发的声音或开场设置不对")
+	}
+	until(t, "回应第二声", func() bool { return r.find("session.instructions.append", "我在，你说") == 1 })
+	r.dev.mic(tone(60))
+	until(t, "接通后继续收", func() bool { return r.heard() == 2 })
+	if !isLoud(r.audio[1]) {
+		t.Fatal("接通后不该是静音")
 	}
 }
 
@@ -252,11 +278,42 @@ func TestRecordedGreeting(t *testing.T) {
 	}
 }
 
+func TestImHere(t *testing.T) {
+	r := newRig(t, "WAKE_WORDS=小美,小美同学", "")
+	const say = "我在，你说"
+	r.b.post(func() { r.b.nudge = 300 * time.Millisecond })
+	r.connect()
+	r.hear("小美。小美同学") // 只喊名字不算说过话
+	until(t, "没人说话时提醒", func() bool { return r.find("session.instructions.append", say) == 1 })
+	r.kws("小美")
+	r.b.post(func() { r.b.end("结束") })
+	r.wait(idle)
+	r.b.post(func() { r.b.nudge = time.Minute })
+	r.connect()
+	r.kws("小美")
+	until(t, "又喊一声时回应", func() bool { return r.find("session.instructions.append", say) == 2 })
+	r.b.post(func() { r.b.end("结束") })
+	r.wait(idle)
+	r.b.post(func() { r.b.nudge = 300 * time.Millisecond })
+	r.connect()
+	r.hear("你好")
+	until(t, "听到你好", func() bool {
+		c := make(chan bool)
+		r.b.post(func() { c <- r.b.c.user != "" })
+		return <-c
+	})
+	time.Sleep(500 * time.Millisecond)
+	if r.find("session.instructions.append", say) != 2 {
+		t.Fatal("用户说过话就不该再提醒")
+	}
+}
+
 func TestMuteWhileSpeaking(t *testing.T) {
 	r := newRig(t, "", "")
 	r.connect()
+	before := r.dev.n()
 	r.speak(tone(300))
-	until(t, "播放", func() bool { return r.dev.n() > 0 })
+	until(t, "播放", func() bool { return r.dev.n() > before })
 	r.dev.mic(tone(60))
 	until(t, "静音帧", func() bool { return r.heard() == 1 })
 	if !bytes.Equal(r.audio[0], make([]byte, 60*bytesPerMs)) {
@@ -292,7 +349,7 @@ func TestInterrupt(t *testing.T) {
 	r := newRig(t, "", "")
 	r.connect()
 	r.speak(tone(3000))
-	until(t, "播放中", func() bool { return r.dev.n() > 5000 })
+	until(t, "播放中", func() bool { return r.dev.n() > len(chime())+5000 })
 	r.kws("小美")
 	until(t, "打断", func() bool { return r.find("session.instructions.append", "打断") == 1 })
 	before := r.dev.n()
@@ -404,7 +461,7 @@ func TestConnectFailure(t *testing.T) {
 	r := newRig(t, "", "reject")
 	r.kws("小美")
 	until(t, "语音提示", func() bool { r.dev.Lock(); defer r.dev.Unlock(); return r.dev.said != "" })
-	if r.st() != idle || r.dev.opens != 0 {
+	if r.st() != idle || r.dev.opens != 1 || r.dev.closes != 1 {
 		t.Fatal("失败后应回到空闲")
 	}
 	r.kws("小美")

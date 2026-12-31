@@ -2,10 +2,8 @@ package main
 
 import (
 	"context"
-	"crypto/tls"
 	"fmt"
 	"net/url"
-	"syscall"
 	"time"
 )
 
@@ -34,19 +32,12 @@ func check(cfg *Config) {
 	for i := 1; i <= 3; i++ {
 		faults, began := majorFaults(), time.Now()
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		l, err := dialLive(ctx, cfg, cfg.Chat, "你是小美，用中文简短聊天。")
+		l, err := dialLive(ctx, cfg, cfg.Chat, "你是小美，用中文简短聊天。", newDiag())
 		if err != nil {
 			fmt.Println("失败：", err)
 		} else {
 			total := time.Since(began)
-			raw := l.ws.c
-			if t, ok := raw.(*tls.Conn); ok {
-				raw = t.NetConn()
-			}
-			var n, rtt uint32
-			if s, ok := raw.(syscall.Conn); ok {
-				n, rtt = retrans(s)
-			}
+			n, rtt := l.netStats()
 			fmt.Printf("第 %d 次共 %d ms，读盘 %d 次，重传 %d 次，往返 %d ms\n", i, total.Milliseconds(), majorFaults()-faults, n, rtt)
 			l.send(obj{"type": "session.close"})
 			time.Sleep(500 * time.Millisecond)

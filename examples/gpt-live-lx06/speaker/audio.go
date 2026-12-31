@@ -20,17 +20,20 @@ const (
 func pcmDur(n int) time.Duration { return time.Duration(n) * time.Millisecond / bytesPerMs }
 
 // isLoud：低于这个响度当作静音。GPT-Live 没有“这句说完了”的事件，只能靠声音判断
-func isLoud(pcm []byte) bool {
+func isLoud(pcm []byte) bool { return power(pcm) > 80*80 }
+
+// power 是平均响度的平方
+func power(pcm []byte) int64 {
 	n := len(pcm) / 2
 	if n == 0 {
-		return false
+		return 0
 	}
 	var sum int64
 	for i := 0; i < n; i++ {
 		v := int64(int16(binary.LittleEndian.Uint16(pcm[i*2:])))
 		sum += v * v
 	}
-	return sum/int64(n) > 80*80
+	return sum / int64(n)
 }
 
 // Player 按实时速度送音频，最多提前 lead，这样打断时能马上停。
@@ -261,7 +264,7 @@ func chime() []byte {
 	for _, hz := range []float64{880, 1319} {
 		for i := range n {
 			t := float64(i) / n
-			v := 6000 * math.Sin(2*math.Pi*hz*float64(i)/rate) * min(1, t*20) * (1 - t)
+			v := 14000 * math.Sin(2*math.Pi*hz*float64(i)/rate) * min(1, t*20) * (1 - t)
 			b = binary.LittleEndian.AppendUint16(b, uint16(int16(v)))
 		}
 	}

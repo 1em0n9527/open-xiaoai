@@ -22,6 +22,13 @@ done
 # 4. Keep Xiaomi's saved logs to 512 KB (2 MB by default) so kws.img fits in /data
 sed 's/^DATA_LOG_SIZE_MAX=.*/DATA_LOG_SIZE_MAX=512/' /usr/sbin/easy_logcut > /tmp/easy_logcut
 chmod 755 /tmp/easy_logcut && mount --bind /tmp/easy_logcut /usr/sbin/easy_logcut
+# 4b. Turn off calls, Xiaomi device linking and phone casting to save memory. Wi-Fi scripts
+#     restart them, so their start scripts are covered with an empty one until the next boot.
+printf '#!/bin/sh\nexit 0\n' > /tmp/off.sh; chmod 755 /tmp/off.sh
+for s in voip idmruntime miplay; do
+  /etc/init.d/$s stop >/dev/null 2>&1
+  mount --bind /tmp/off.sh /etc/init.d/$s
+done
 # 5. Wake-word listener
 [ -x /data/open-xiaoai/start-kws.sh ] && /data/open-xiaoai/start-kws.sh >/dev/null 2>&1 &
 # 6. Restart the speaker if the network stays gone (at most once an hour)

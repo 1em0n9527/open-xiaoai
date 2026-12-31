@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -19,6 +20,7 @@ const (
 	tail           = 500 * time.Millisecond // AI 说完后再等一会儿才开麦，避开余音
 	dropQuiet      = 600 * time.Millisecond // 打断后，等旧的回答安静这么久再恢复播放
 	dropMax        = 5 * time.Second
+	chimeTail      = 250 * time.Millisecond // 叮咚响完后多久开始收音，比 tail 短，免得漏掉用户的头几个字
 	utteranceGap   = time.Second
 )
 
@@ -85,6 +87,7 @@ type Bridge struct {
 	dev      Device
 	load     func() (*Config, error)
 	sayDelay time.Duration
+	nudge    time.Duration // 接通后这么久没听到用户说话，就出声告诉他在听
 	queue    chan func()
 	saving   int
 	memory   Memory
@@ -99,8 +102,14 @@ type call struct {
 	live                    *Live
 	cancel                  context.CancelFunc
 	player                  *Player
-	greeted                 bool   // 已经播了录好的开场白
-	early                   []byte // 接通前用户说的话
+	diag                    *Diag
+	began                   time.Time // 听到唤醒词的时刻
+	answered                bool      // AI 已经出过声
+	spoke                   bool      // 用户说过唤醒词以外的话
+	again                   bool      // 接通前又喊了一声
+	nudged                  bool      // 已经让 AI 说过“我在听”
+	micPeak                 int64     // 麦克风收到的最大响度，用来查“说了话却没反应”
+	early                   []byte    // 接通前用户说的话
 	opened, dropping        bool
 	lastSound, lastActivity time.Time
 	lastDropped, dropUntil  time.Time
@@ -113,7 +122,7 @@ type call struct {
 }
 
 func newBridge(dir string, dev Device) *Bridge {
-	return &Bridge{dir: dir, dev: dev, sayDelay: 2 * time.Second, queue: make(chan func(), 512),
+	return &Bridge{dir: dir, dev: dev, sayDelay: 2 * time.Second, nudge: 5 * time.Second, queue: make(chan func(), 512),
 		load: func() (*Config, error) { return loadConfig(dir) }}
 }
 
@@ -192,12 +201,17 @@ func (b *Bridge) config() *Config {
 func (b *Bridge) begin(cfg *Config, mode Mode, hush bool) {
 	b.st = starting
 	ctx, cancel := context.WithCancel(context.Background())
-	c := &call{cfg: cfg, mode: mode, cancel: cancel}
+	c := &call{cfg: cfg, mode: mode, cancel: cancel, began: time.Now(), diag: newDiag()}
 	b.c = c
-	c.player = &Player{send: b.dev.Play, lead: 500 * time.Millisecond, prebuffer: 700 * time.Millisecond,
+	play := func(p []byte) {
+		began := time.Now()
+		b.dev.Play(p)
+		c.diag.Took("喇叭", time.Since(began))
+	}
+	c.player = &Player{send: play, lead: 500 * time.Millisecond, prebuffer: 700 * time.Millisecond,
 		after: func(d time.Duration, f func()) *time.Timer { return b.after(c, d, f) }}
 	logf("📞 正在接通 GPT-Live %s…", mode.Name)
-	if !b.greet(c, hush) {
+	if !b.listen(c, hush) {
 		go b.dev.Chime()
 	}
 	prompt := readText(mode.PromptFile)
@@ -223,7 +237,7 @@ func (b *Bridge) begin(cfg *Config, mode Mode, hush bool) {
 		var live *Live
 		err := errors.New("提示词文件是空的：" + mode.PromptFile)
 		if prompt != "" {
-			live, err = dialLive(ctx, cfg, c.mode, prompt)
+			live, err = dialLive(ctx, cfg, c.mode, prompt, c.diag)
 		}
 		if live != nil {
 			b.post(func() { b.started(c, live) })
@@ -239,16 +253,21 @@ func (b *Bridge) begin(cfg *Config, mode Mode, hush bool) {
 	}()
 }
 
-// greet 立刻播放录好的开场白并开始收音，用户不用等接通。没有录音或小爱也被唤醒时返回 false
-func (b *Bridge) greet(c *call, hush bool) bool {
-	if hush || c.mode.Memory {
+// listen 叮咚一声就开始收音，用户不用等接通，接通前说的话先存着。
+// 小爱也被唤醒（要先让它安静）或上英语课（老师先开口）时返回 false
+func (b *Bridge) listen(c *call, hush bool) bool {
+	if hush || c.mode.Memory || !b.open(c) {
 		return false
 	}
 	pcm, err := os.ReadFile(filepath.Join(b.dir, "greeting.pcm"))
-	if err != nil || len(pcm) < bytesPerMs*300 || len(pcm)%2 != 0 || !b.open(c) {
-		return false
+	if err != nil || len(pcm) < bytesPerMs*300 || len(pcm)%2 != 0 {
+		c.mode.Greeting = "用户刚刚叫了你，也听到了提示音。不要打招呼，也不要说“来啦”“我在”。用户可能已经开始说话：听到什么就直接回应；没听到就保持安静，等用户说。"
+		ding := chime()
+		b.dev.Play(ding) // 不经过 player，它会先攒缓冲
+		c.lastSound = time.Now().Add(pcmDur(len(ding)) + chimeTail - tail)
+		return true
 	}
-	c.greeted = true
+	// 放了录好的开场白，就用它代替叮咚
 	c.mode.Greeting = "你刚才已经用语音对用户说了“来啦，想聊什么呀？”，用户听到了。不要再打招呼，保持安静，等用户说话。"
 	c.player.Push(pcm)
 	c.lastSound = time.Now().Add(c.player.Remaining())
@@ -256,7 +275,14 @@ func (b *Bridge) greet(c *call, hush bool) bool {
 }
 
 func (b *Bridge) open(c *call) bool {
-	if err := b.dev.Open(func(pcm []byte) { b.post(func() { b.onMic(c, pcm) }) }); err != nil {
+	if err := b.dev.Open(func(pcm []byte) {
+		c.diag.Tick("麦克风")
+		came := time.Now()
+		b.post(func() {
+			c.diag.Took("程序", time.Since(came))
+			b.onMic(c, pcm)
+		})
+	}); err != nil {
 		logf("❌ 打不开麦克风或喇叭：%v", err)
 		return false
 	}
@@ -294,9 +320,9 @@ func (b *Bridge) ready(c *call, err error) {
 	b.st = active
 	if len(c.early) > 0 {
 		c.live.SendAudio(c.early)
-		c.early = nil
 	}
-	logf("🟢 已接通")
+	logf("🟢 已接通，唤醒后 %d ms，补发 %d ms 声音", time.Since(c.began).Milliseconds(), pcmDur(len(c.early)).Milliseconds())
+	c.early = nil
 	c.lastActivity = time.Now()
 	c.timers = append(c.timers, b.after(c, c.mode.Max, func() { b.end("达到单次时长上限") }))
 	if w := c.mode.WrapUp; w > 0 && w < c.mode.Max {
@@ -306,7 +332,34 @@ func (b *Bridge) ready(c *call, err error) {
 			}
 		}))
 	}
+	b.after(c, b.nudge, func() {
+		if !c.spoke && onlyName(c.user, c.mode.Wake) {
+			b.imHere(c)
+		}
+	})
+	if c.again {
+		b.imHere(c)
+	}
 	b.checkIdle(c)
+}
+
+// onlyName：除了唤醒词什么都没说
+func onlyName(s string, wake []string) bool {
+	s = normalize(s)
+	for _, w := range slices.SortedFunc(slices.Values(wake), func(a, b string) int { return len(b) - len(a) }) {
+		s = strings.ReplaceAll(s, normalize(w), "")
+	}
+	return s == ""
+}
+
+// imHere：用户没听到叮咚，或以为没唤醒又喊了一声时，让 AI 出一声。AI 已经出过声就不用
+func (b *Bridge) imHere(c *call) {
+	if b.st != active || c.nudged || c.answered {
+		return
+	}
+	c.nudged = true
+	logf("💬 用户在等回应，提醒一声")
+	c.live.Instruct("用户叫了你，但可能不知道你已经在听。现在立刻说“我在，你说。”，然后停下来听。如果用户已经说了别的话，就直接回应他。")
 }
 
 func (b *Bridge) failed(err error) {
@@ -347,6 +400,7 @@ func (b *Bridge) onMic(c *call, pcm []byte) {
 	if !c.cfg.FullDuplex && c.speaking() {
 		clear(pcm)
 	}
+	c.micPeak = max(c.micPeak, power(pcm))
 	c.live.SendAudio(pcm)
 }
 
@@ -413,6 +467,10 @@ func (b *Bridge) onAiAudio(c *call, pcm []byte) {
 		c.player.PushQuiet(pcm)
 		return
 	}
+	if !c.answered {
+		c.answered = true
+		logf("⏱️ 第一次回话，唤醒后 %d ms", now.Sub(c.began).Milliseconds())
+	}
 	c.player.Push(pcm)
 	c.lastSound = now.Add(c.player.Remaining())
 	c.lastActivity = now
@@ -424,6 +482,7 @@ func (c *call) flushUser() string {
 	if text != "" {
 		logf("🧑 %s", text)
 		c.childSpoke = true
+		c.spoke = c.spoke || !onlyName(text, c.mode.Wake)
 		c.note("孩子：" + text)
 	}
 	return text
@@ -446,11 +505,15 @@ func (c *call) note(s string) {
 
 func (b *Bridge) interrupt() {
 	c := b.c
+	if b.st == starting {
+		c.again = true
+	}
 	if b.st != active {
 		return
 	}
 	c.lastActivity = time.Now()
-	if !c.speaking() {
+	if !c.speaking() || !c.answered { // AI 还没出过声，响着的只是叮咚
+		b.imHere(c)
 		return
 	}
 	logf("✋ 打断")
@@ -495,7 +558,14 @@ func (b *Bridge) closed(c *call, reason string) {
 	if c.player.gaps > 0 {
 		gaps = sprintf("，声音断供 %d 次", c.player.gaps)
 	}
+	if !c.childSpoke {
+		gaps += sprintf("，没听到用户说话（麦克风最大响度 %.0f）", math.Sqrt(float64(c.micPeak)))
+	}
 	logf("⏹️ 会话结束（%s），通话 %.0f 秒，语音约 $%.3f%s", reason, c.seconds, c.seconds/60*pricePerMinute, gaps)
+	if c.live != nil && c.live.lost > 0 {
+		logf("⚠️ 网络堵住，丢了 %d 块麦克风声音", c.live.lost)
+	}
+	logf("🔎 %s", c.diag.Summary(c.live))
 	b.finish(c)
 	if c.mode.Memory && c.childSpoke {
 		logf("📝 正在整理学习进度…")

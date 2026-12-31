@@ -34,10 +34,12 @@ type Live struct {
 	out  chan []byte
 	quit chan struct{}
 	once sync.Once
+	diag *Diag
+	lost int // 网络堵住时丢掉的麦克风声音
 }
 
 // dialLive 连接并等待 session.started
-func dialLive(ctx context.Context, c *Config, m Mode, instructions string) (*Live, error) {
+func dialLive(ctx context.Context, c *Config, m Mode, instructions string, d *Diag) (*Live, error) {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	began := time.Now()
@@ -73,7 +75,7 @@ func dialLive(ctx context.Context, c *Config, m Mode, instructions string) (*Liv
 			if !unhook() { // 刚好在这一刻被取消，连接已经关了
 				return nil, ctx.Err()
 			}
-			l := &Live{ws: ws, out: make(chan []byte, 200), quit: make(chan struct{})}
+			l := &Live{ws: ws, out: make(chan []byte, 200), quit: make(chan struct{}), diag: d}
 			go l.writer()
 			logf("⏱️ 连上 %d ms，会话就绪 %d ms", opened.Milliseconds(), time.Since(began).Milliseconds())
 			return l, nil
@@ -91,7 +93,10 @@ func (l *Live) writer() {
 	for {
 		select {
 		case b := <-l.out:
-			if l.ws.Write(b) != nil {
+			began := time.Now()
+			err := l.ws.Write(b)
+			l.diag.Took("发送", time.Since(began))
+			if err != nil {
 				l.ws.Close() // 读取那边会发现并收尾
 				return
 			}
@@ -108,6 +113,7 @@ func (l *Live) Read(on func(*Event)) {
 		if err != nil {
 			return
 		}
+		l.diag.Tick("接收")
 		e := &Event{}
 		if json.Unmarshal(raw, e) == nil {
 			on(e)
@@ -126,6 +132,7 @@ func (l *Live) send(v obj) {
 // SendAudio 积压超过约 1 秒就丢掉新的：补发旧声音没有意义，还会因为超速被 GPT-Live 拒收
 func (l *Live) SendAudio(pcm []byte) {
 	if len(l.out) > 16 {
+		l.lost++
 		return
 	}
 	l.send(obj{"type": "session.input_audio.append", "audio": base64.StdEncoding.EncodeToString(pcm)})

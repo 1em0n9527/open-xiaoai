@@ -38,7 +38,11 @@ func dialTCP(ctx context.Context, addr string) (net.Conn, error) {
 		}
 		known.Delete(addr)
 	}
-	c, err := (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+	// 先走 IPv4：音箱每隔几秒就重设一次 IPv6 地址，实测延迟忽高忽低。IPv4 不通再随系统选
+	c, err := (&net.Dialer{Timeout: 3 * time.Second}).DialContext(ctx, "tcp4", addr)
+	if err != nil {
+		c, err = (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+	}
 	if err == nil {
 		known.Store(addr, c.RemoteAddr().String())
 	}
